@@ -733,31 +733,163 @@ pub fn build_js_end(config: &AppConfig, session_nonce: &str) -> String {
     return best;
   }}
 
-  function extractShortcodeFromElement(el) {{
-    if (el) {{
-      const links = el.querySelectorAll('a[href*="/p/"], a[href*="/reel/"], a[href*="/reels/"], a[href*="/tv/"]');
-      for (let i = 0; i < links.length; i++) {{
-        const href = links[i].getAttribute("href") || "";
-        const m = /\/(?:p|reel|reels|tv)\/([A-Za-z0-9_-]+)/.exec(href);
-        if (m && m[1]) return m[1];
-      }}
-    }}
-    const pm = /\/(?:p|reel|reels|tv)\/([A-Za-z0-9_-]+)/.exec(location.pathname);
-    return pm && pm[1] ? pm[1] : null;
+  // "/reels/audio/<id>/" and friends are routes, not shortcodes.
+  function shortcodeFromPath(path) {{
+    const m = /\/(?:p|reel|reels|tv)\/([A-Za-z0-9_-]+)/.exec(String(path || ""));
+    if (!m || /^(?:audio|videos|explore|create)$/i.test(m[1])) return null;
+    return m[1];
   }}
 
-  function lookupHydrationVideo(shortcode) {{
-    if (!shortcode) return null;
+  function extractShortcodeFromElement(el) {{
+    if (el) {{
+      const links = Array.from(
+        el.querySelectorAll('a[href*="/p/"], a[href*="/reel/"], a[href*="/reels/"], a[href*="/tv/"]')
+      );
+      // The timestamp permalink always belongs to the post itself; captions may link elsewhere.
+      const permalink = links.find(function (a) {{ return Boolean(a.querySelector("time")); }});
+      if (permalink) links.unshift(permalink);
+      for (let i = 0; i < links.length; i++) {{
+        const code = shortcodeFromPath(links[i].getAttribute("href"));
+        if (code) return code;
+      }}
+    }}
+    return shortcodeFromPath(location.pathname);
+  }}
+
+  // Visible part of `el` after clipping by overflow containers up to `root`.
+  // Off-screen carousel slides sit next to the active one and are only hidden by overflow.
+  function visibleAreaWithin(el, root) {{
+    const r = el.getBoundingClientRect();
+    let left = r.left, right = r.right, top = r.top, bottom = r.bottom;
+    let node = el.parentElement;
+    while (node) {{
+      const cs = getComputedStyle(node);
+      const c = node.getBoundingClientRect();
+      if (cs.overflowX !== "visible") {{
+        left = Math.max(left, c.left);
+        right = Math.min(right, c.right);
+      }}
+      if (cs.overflowY !== "visible") {{
+        top = Math.max(top, c.top);
+        bottom = Math.min(bottom, c.bottom);
+      }}
+      if (node === root) break;
+      node = node.parentElement;
+    }}
+    return Math.max(0, right - left) * Math.max(0, bottom - top);
+  }}
+
+  // The photo or video the user is actually looking at inside one post.
+  function pickActiveMedia(root) {{
+    if (!root) return null;
+    let img = null, imgArea = 0, vid = null, vidArea = 0;
+    root.querySelectorAll("img, video").forEach(function (el) {{
+      const r = el.getBoundingClientRect();
+      if (r.width < 120 || r.height < 120) return;
+      const area = visibleAreaWithin(el, root);
+      if (el.tagName === "VIDEO") {{
+        if (area > vidArea) {{ vid = el; vidArea = area; }}
+      }} else if (area > imgArea) {{
+        img = el;
+        imgArea = area;
+      }}
+    }});
+    // A video slide usually has its poster <img> stacked in the same place.
+    return vid && vidArea >= imgArea * 0.7 ? vid : img;
+  }}
+
+  // The reel closest to the middle of the window.
+  function pickCenteredVideo() {{
+    const vh = window.innerHeight || 800;
+    let best = null, bestDist = Infinity;
+    document.querySelectorAll("video").forEach(function (v) {{
+      const r = v.getBoundingClientRect();
+      if (r.width < 120 || r.height < 120 || r.bottom <= 0 || r.top >= vh) return;
+      const dist = Math.abs((r.top + r.bottom) / 2 - vh / 2);
+      if (dist < bestDist) {{ best = v; bestDist = dist; }}
+    }});
+    return best;
+  }}
+
+  function resolveActiveReelShortcode() {{
+    // Instagram keeps the address in sync with the reel on screen.
+    const fromPath = shortcodeFromPath(location.pathname);
+    if (fromPath) return fromPath;
+    // Bare /reels/: climb from the centred video, never past its own card.
+    let node = pickCenteredVideo();
+    while (node && node !== document.body) {{
+      if (node.querySelectorAll("video").length > 1) return null;
+      const links = node.querySelectorAll('a[href*="/p/"], a[href*="/reel/"], a[href*="/reels/"]');
+      for (let i = 0; i < links.length; i++) {{
+        const code = shortcodeFromPath(links[i].getAttribute("href"));
+        if (code) return code;
+      }}
+      node = node.parentElement;
+    }}
+    return null;
+  }}
+
+  function hasMediaPayload(node) {{
+    return Boolean(
+      node.video_versions || node.image_versions2 || node.carousel_media ||
+      node.video_url || node.display_url || node.edge_sidecar_to_children
+    );
+  }}
+
+  function findMediaNodeByShortcode(root, shortcode) {{
+    const stack = [root];
+    let photoOnly = null;
+    while (stack.length) {{
+      const node = stack.pop();
+      if (!node || typeof node !== "object") continue;
+      if ((node.code === shortcode || node.shortcode === shortcode) && hasMediaPayload(node)) {{
+        if (node.video_versions || node.video_url || node.carousel_media || node.edge_sidecar_to_children) {{
+          return node;
+        }}
+        photoOnly = photoOnly || node;
+      }}
+      const vals = Array.isArray(node) ? node : Object.values(node);
+      for (let i = vals.length - 1; i >= 0; i--) {{
+        if (vals[i] && typeof vals[i] === "object") stack.push(vals[i]);
+      }}
+    }}
+    return photoOnly;
+  }}
+
+  function mediaFromNode(node) {{
+    const v = node.video_versions && node.video_versions[0];
+    const c = node.image_versions2 && node.image_versions2.candidates && node.image_versions2.candidates[0];
+    return {{
+      videoUrl: (v && v.url) || node.video_url || null,
+      imageUrl: (c && c.url) || node.display_url || null,
+      audioUrl: null,
+      username: (node.user && node.user.username) || (node.owner && node.owner.username) || null,
+      carouselItems: extractCarouselItemsFromNode(node)
+    }};
+  }}
+
+  function lookupHydrationMedia(shortcode) {{
     const scripts = document.querySelectorAll('script[type="application/json"]');
     for (let i = 0; i < scripts.length; i++) {{
       const txt = scripts[i].textContent || "";
-      if (txt.indexOf(shortcode) === -1 || txt.indexOf("video_versions") === -1) continue;
-      const m = /"video_versions"\s*:\s*\[\s*\{{[^}}]*?"url"\s*:\s*"([^"]+)"/.exec(txt);
-      if (m && m[1]) {{
-        try {{ return JSON.parse('"' + m[1] + '"'); }} catch (_) {{ return m[1].replace(/\\\//g, "/"); }}
-      }}
+      if (txt.indexOf('"' + shortcode + '"') === -1) continue;
+      try {{
+        const node = findMediaNodeByShortcode(JSON.parse(txt), shortcode);
+        if (node) return mediaFromNode(node);
+      }} catch (_) {{}}
     }}
     return null;
+  }}
+
+  function shortcodeToMediaId(shortcode) {{
+    // Private posts append a 28-character key to the shortcode.
+    const code = shortcode.length > 28 ? shortcode.slice(0, -28) : shortcode;
+    const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let id = BigInt(0);
+    for (let i = 0; i < code.length; i++) {{
+      id = id * BigInt(64) + BigInt(alphabet.indexOf(code[i]));
+    }}
+    return id.toString();
   }}
 
   function extractCarouselItemsFromNode(item) {{
@@ -770,7 +902,7 @@ pub fn build_js_end(config: &AppConfig, session_nonce: &str) -> String {
         const vUrl = (slide.video_versions && slide.video_versions[0] && slide.video_versions[0].url) || slide.video_url || null;
         const iUrl = (slide.image_versions2 && slide.image_versions2.candidates && slide.image_versions2.candidates[0] && slide.image_versions2.candidates[0].url) || slide.display_url || null;
         if (vUrl || iUrl) {{
-          out.push({{ url: vUrl || iUrl, isVideo: Boolean(vUrl) }});
+          out.push({{ url: vUrl || iUrl, isVideo: Boolean(vUrl), imageUrl: iUrl }});
         }}
       }}
     }} else if (item.edge_sidecar_to_children && Array.isArray(item.edge_sidecar_to_children.edges)) {{
@@ -781,60 +913,44 @@ pub fn build_js_end(config: &AppConfig, session_nonce: &str) -> String {
         const vUrl = node.video_url || null;
         const iUrl = node.display_url || null;
         if (vUrl || iUrl) {{
-          out.push({{ url: vUrl || iUrl, isVideo: Boolean(node.is_video || vUrl) }});
+          out.push({{ url: vUrl || iUrl, isVideo: Boolean(vUrl), imageUrl: iUrl }});
         }}
       }}
     }}
     return out;
   }}
 
-  async function resolveShortcodeMedia(shortcode, requireCarousel) {{
+  // `need` is "video", "carousel" or "any". Every source is matched against the
+  // shortcode, so a miss returns null instead of some other post's media.
+  async function resolveShortcodeMedia(shortcode, need) {{
     if (!shortcode) return null;
+    const satisfies = function (m) {{
+      if (!m) return false;
+      const isCarousel = Array.isArray(m.carouselItems) && m.carouselItems.length > 0;
+      if (need === "carousel") return isCarousel;
+      if (need === "video") return Boolean(m.videoUrl);
+      return Boolean(m.videoUrl || m.imageUrl || isCarousel);
+    }};
     const reg = window.__instafastMediaRegistry;
-    if (reg && reg.has(shortcode)) {{
-      const cached = reg.get(shortcode);
-      if (!requireCarousel || (cached && Array.isArray(cached.carouselItems) && cached.carouselItems.length > 0)) {{
-        return cached;
-      }}
+    const cached = reg && reg.get(shortcode);
+    if (satisfies(cached)) return cached;
+    const hydrated = lookupHydrationMedia(shortcode);
+    if (satisfies(hydrated)) return hydrated;
+
+    const endpoints = [
+      "/api/v1/media/" + shortcodeToMediaId(shortcode) + "/info/",
+      "/p/" + encodeURIComponent(shortcode) + "/?__a=1&__d=dis"
+    ];
+    for (let i = 0; i < endpoints.length; i++) {{
+      try {{
+        const resp = await fetch(endpoints[i], {{ credentials: "include", headers: igApiHeaders() }});
+        if (!resp.ok) continue;
+        const node = findMediaNodeByShortcode(await resp.json(), shortcode);
+        const media = node ? mediaFromNode(node) : null;
+        if (satisfies(media)) return media;
+      }} catch (_) {{}}
     }}
-    if (!requireCarousel) {{
-      const hydUrl = lookupHydrationVideo(shortcode);
-      if (hydUrl) {{
-        return {{ videoUrl: hydUrl, imageUrl: null, audioUrl: null, username: null, carouselItems: [] }};
-      }}
-    }}
-    try {{
-      const resp = await fetch("/p/" + encodeURIComponent(shortcode) + "/?__a=1&__d=dis", {{
-        credentials: "include",
-        headers: igApiHeaders()
-      }});
-      if (!resp.ok) return null;
-      const data = await resp.json();
-      const item =
-        (data && data.items && data.items[0]) ||
-        (data && data.graphql && data.graphql.shortcode_media) ||
-        null;
-      if (!item) return null;
-      const videoUrl =
-        (item.video_versions && item.video_versions[0] && item.video_versions[0].url) ||
-        item.video_url ||
-        null;
-      const imageUrl =
-        (item.image_versions2 && item.image_versions2.candidates && item.image_versions2.candidates[0] && item.image_versions2.candidates[0].url) ||
-        item.display_url ||
-        null;
-      const username = (item.user && item.user.username) || (item.owner && item.owner.username) || null;
-      const carouselItems = extractCarouselItemsFromNode(item);
-      return {{
-        videoUrl: videoUrl,
-        imageUrl: imageUrl,
-        audioUrl: null,
-        username: username,
-        carouselItems: carouselItems
-      }};
-    }} catch (_) {{
-      return null;
-    }}
+    return null;
   }}
 
   async function resolveActiveStoryMedia(wantMusic) {{
@@ -923,20 +1039,31 @@ pub fn build_js_end(config: &AppConfig, session_nonce: &str) -> String {
     return null;
   }}
 
-  function isArticleCarousel(article) {{
+  function carouselSlideMedia(article) {{
+    // Comments are also `ul > li` and carry avatars, so ignore small images.
+    return Array.from(article.querySelectorAll("ul > li video, ul > li img")).filter(function (el) {{
+      const r = el.getBoundingClientRect();
+      return r.width >= 120 && r.height >= 120;
+    }});
+  }}
+
+  function isArticleCarousel(article, shortcode) {{
     if (!article) return false;
     if (article.getAttribute("data-if-media-type") === "carousel") return true;
-    if (article.querySelector('button[aria-label*="Next"], button[aria-label*="Avançar"], button[aria-label*="Go back"], button[aria-label*="Voltar"]')) {{
+    const reg = window.__instafastMediaRegistry;
+    const known = shortcode && reg ? reg.get(shortcode) : null;
+    if (known && Array.isArray(known.carouselItems) && known.carouselItems.length > 0) return true;
+    if (article.querySelector('button[aria-label*="Next"], button[aria-label*="Avançar"], button[aria-label*="Go back"], button[aria-label*="Voltar"], button[aria-label*="İleri"], button[aria-label*="Geri"]')) {{
       return true;
     }}
-    return article.querySelectorAll("ul > li img, ul > li video").length > 1;
+    const slides = new Set(carouselSlideMedia(article).map(function (el) {{ return el.closest("li"); }}));
+    return slides.size > 1;
   }}
 
   function collectDomCarouselMedia(article) {{
     const seen = new Set();
     const out = [];
-    const nodes = article.querySelectorAll("ul > li video, ul > li img");
-    nodes.forEach(function (node) {{
+    carouselSlideMedia(article).forEach(function (node) {{
       const u = resolveBestMediaUrl(node);
       if (u && u.indexOf("blob:") !== 0 && !seen.has(u)) {{
         seen.add(u);
@@ -944,6 +1071,39 @@ pub fn build_js_end(config: &AppConfig, session_nonce: &str) -> String {
       }}
     }});
     return out;
+  }}
+
+  // CDN file names are the same for every size of one picture.
+  function cdnFileName(url) {{
+    const m = /\/([^/?#]+)(?:[?#]|$)/.exec(String(url || "").replace(/^https?:\/\/[^/]+/, ""));
+    return m ? m[1] : "";
+  }}
+
+  // Which carousel item is on screen? Slides are virtualized, so DOM order is not the
+  // index: anchor on any rendered picture we can identify and count slide widths from it.
+  function activeCarouselIndex(article, active, items) {{
+    const names = items.map(function (it) {{ return cdnFileName(it.imageUrl); }});
+    const ar = active.getBoundingClientRect();
+    const center = (ar.left + ar.right) / 2;
+    const candidates = [{{ url: active.getAttribute("poster"), offset: 0 }}];
+    carouselSlideMedia(article).forEach(function (el) {{
+      const r = el.getBoundingClientRect();
+      const offset = Math.round((center - (r.left + r.right) / 2) / ar.width);
+      candidates.push({{ url: el.tagName === "VIDEO" ? el.getAttribute("poster") : (el.currentSrc || el.src), offset: offset }});
+    }});
+    candidates.sort(function (a, b) {{ return Math.abs(a.offset) - Math.abs(b.offset); }});
+    for (let i = 0; i < candidates.length; i++) {{
+      const name = cdnFileName(candidates[i].url);
+      const at = name ? names.indexOf(name) : -1;
+      if (at !== -1 && items[at + candidates[i].offset]) return at + candidates[i].offset;
+    }}
+    const li = active.closest("li");
+    const tx = li && /translateX\((-?[\d.]+)px\)/.exec(li.getAttribute("style") || "");
+    if (tx) {{
+      const idx = Math.round(parseFloat(tx[1]) / ar.width);
+      if (items[idx]) return idx;
+    }}
+    return -1;
   }}
 
   function closeDownloadPopover() {{
@@ -1015,49 +1175,51 @@ pub fn build_js_end(config: &AppConfig, session_nonce: &str) -> String {
   }}
 
   async function downloadCurrentSlideFromArticle(article, shortcode, username) {{
-    const videos = Array.from(article.querySelectorAll("video")).filter(function (v) {{
-      const r = v.getBoundingClientRect();
-      return r.width > 80 && r.height > 80;
-    }});
-    const img = pickLargestVisibleImage(article) || article.querySelector("img");
-    if (videos.length > 0 && (!img || videos[0].getBoundingClientRect().width >= img.getBoundingClientRect().width * 0.7)) {{
-      const directSrc = resolveBestMediaUrl(videos[0]);
-      if (directSrc && directSrc.indexOf("blob:") !== 0) {{
-        triggerDownload({{ url: directSrc, mediaType: "feed_video", username: username }});
-        return;
-      }}
-      showToast(tr("Resolving high-resolution video...", "Resolvendo vídeo em alta resolução..."));
-      const resolved = await resolveShortcodeMedia(shortcode, false);
-      if (resolved && resolved.videoUrl) {{
-        triggerDownload({{
-          url: resolved.videoUrl,
-          mediaType: "feed_video",
-          username: resolved.username || username,
-          filenameHint: shortcode ? (shortcode + ".mp4") : null
-        }});
-        return;
-      }}
+    // Read the slide now: the user may swipe while the URL is being resolved.
+    const active = pickActiveMedia(article);
+    if (!active) {{
+      showToast(tr("Could not find this post's media", "Não foi possível localizar a mídia deste post"));
+      return;
     }}
-    const imgUrl = resolveBestMediaUrl(img);
-    if (imgUrl && imgUrl.indexOf("blob:") !== 0) {{
+    const directSrc = resolveBestMediaUrl(active);
+    const isVideo = active.tagName === "VIDEO";
+    if (directSrc && directSrc.indexOf("blob:") !== 0) {{
       triggerDownload({{
-        url: imgUrl,
-        mediaType: "carousel",
+        url: directSrc,
+        mediaType: isVideo ? "feed_video" : "carousel",
         username: username,
-        filenameHint: shortcode ? (shortcode + ".jpg") : null
+        filenameHint: shortcode ? (shortcode + (isVideo ? ".mp4" : ".jpg")) : null
       }});
       return;
     }}
-    if (shortcode) {{
-      const resolved = await resolveShortcodeMedia(shortcode, false);
-      if (resolved && (resolved.videoUrl || resolved.imageUrl)) {{
-        triggerDownload({{
-          url: resolved.videoUrl || resolved.imageUrl,
-          mediaType: resolved.videoUrl ? "feed_video" : "carousel",
-          username: resolved.username || username
-        }});
-      }}
+    const indexIn = function (items) {{
+      const videos = items.filter(function (it) {{ return it.isVideo; }});
+      if (isVideo && videos.length === 1) return items.indexOf(videos[0]);
+      return activeCarouselIndex(article, active, items);
+    }};
+    const reg = window.__instafastMediaRegistry;
+    const known = shortcode && reg ? reg.get(shortcode) : null;
+    let items = (known && known.carouselItems) || [];
+    let idx = items.length > 0 ? indexIn(items) : -1;
+    let owner = known && known.username;
+    if (idx === -1) {{
+      showToast(tr("Resolving high-resolution video...", "Resolvendo vídeo em alta resolução..."));
+      const resolved = await resolveShortcodeMedia(shortcode, "carousel");
+      items = (resolved && resolved.carouselItems) || [];
+      idx = items.length > 0 ? indexIn(items) : -1;
+      owner = resolved && resolved.username;
     }}
+    const item = items[idx];
+    if (!item || item.isVideo !== isVideo) {{
+      showToast(tr("Could not resolve video URL", "Não foi possível resolver a URL do vídeo"));
+      return;
+    }}
+    triggerDownload({{
+      url: item.url,
+      mediaType: item.isVideo ? "feed_video" : "carousel",
+      username: owner || username,
+      filenameHint: shortcode + "_" + String(idx + 1).padStart(2, "0") + (item.isVideo ? ".mp4" : ".jpg")
+    }});
   }}
 
   async function downloadAllCarouselFromArticle(article, shortcode, username) {{
@@ -1065,7 +1227,7 @@ pub fn build_js_end(config: &AppConfig, session_nonce: &str) -> String {
     let items = [];
     let resolvedUser = username;
     if (shortcode) {{
-      const resolved = await resolveShortcodeMedia(shortcode, true);
+      const resolved = await resolveShortcodeMedia(shortcode, "carousel");
       if (resolved) {{
         resolvedUser = resolved.username || username;
         if (Array.isArray(resolved.carouselItems) && resolved.carouselItems.length > 0) {{
@@ -1099,7 +1261,7 @@ pub fn build_js_end(config: &AppConfig, session_nonce: &str) -> String {
     const authorLink = article.querySelector("header a[href^='/']");
     const username = authorLink ? authorLink.textContent.trim().replace(/^@/, "") : null;
 
-    if (isArticleCarousel(article) && cfg().download_carousels && anchorBtn) {{
+    if (isArticleCarousel(article, shortcode) && cfg().download_carousels && anchorBtn) {{
       openCarouselDownloadMenu(
         anchorBtn,
         function () {{ downloadCurrentSlideFromArticle(article, shortcode, username); }},
@@ -1108,48 +1270,45 @@ pub fn build_js_end(config: &AppConfig, session_nonce: &str) -> String {
       return;
     }}
 
-    const hasVideo = Boolean(article.querySelector("video"));
-    if (hasVideo) {{
+    const active = pickActiveMedia(article);
+    const directSrc = active ? resolveBestMediaUrl(active) : "";
+    const isDirect = Boolean(directSrc) && directSrc.indexOf("blob:") !== 0;
+    if ((active && active.tagName === "VIDEO") || (!active && article.querySelector("video"))) {{
       showToast(tr("Resolving high-resolution video...", "Resolvendo vídeo em alta resolução..."));
-      const resolved = await resolveShortcodeMedia(shortcode, false);
-      if (resolved && resolved.videoUrl) {{
+      const resolved = await resolveShortcodeMedia(shortcode, "video");
+      if (resolved) {{
         triggerDownload({{
           url: resolved.videoUrl,
           mediaType: shortcode && location.pathname.indexOf("/reel") === 0 ? "reel" : "feed_video",
           username: resolved.username || username,
           filenameHint: shortcode ? (shortcode + ".mp4") : null
         }});
-        return;
-      }}
-      const vid = article.querySelector("video");
-      const directSrc = resolveBestMediaUrl(vid);
-      if (directSrc && directSrc.indexOf("blob:") !== 0) {{
+      }} else if (isDirect) {{
         triggerDownload({{ url: directSrc, mediaType: "feed_video", username: username }});
-        return;
+      }} else {{
+        showToast(tr("Could not resolve video URL", "Não foi possível resolver a URL do vídeo"));
       }}
-      showToast(tr("Could not resolve video URL", "Não foi possível resolver a URL do vídeo"));
       return;
     }}
 
-    const img = pickLargestVisibleImage(article) || article.querySelector("img");
-    const imgUrl = resolveBestMediaUrl(img);
-    if (imgUrl && imgUrl.indexOf("blob:") !== 0) {{
-      const isCarousel = isArticleCarousel(article);
+    if (isDirect) {{
       triggerDownload({{
-        url: imgUrl,
-        mediaType: isCarousel ? "carousel" : "feed_photo",
+        url: directSrc,
+        mediaType: isArticleCarousel(article, shortcode) ? "carousel" : "feed_photo",
         username: username,
         filenameHint: shortcode ? (shortcode + ".jpg") : null
       }});
-    }} else if (shortcode) {{
-      const resolved = await resolveShortcodeMedia(shortcode, false);
-      if (resolved && (resolved.imageUrl || resolved.videoUrl)) {{
-        triggerDownload({{
-          url: resolved.videoUrl || resolved.imageUrl,
-          mediaType: resolved.videoUrl ? "feed_video" : "feed_photo",
-          username: resolved.username || username
-        }});
-      }}
+      return;
+    }}
+    const resolved = await resolveShortcodeMedia(shortcode, "any");
+    if (resolved && (resolved.imageUrl || resolved.videoUrl)) {{
+      triggerDownload({{
+        url: resolved.videoUrl || resolved.imageUrl,
+        mediaType: resolved.videoUrl ? "feed_video" : "feed_photo",
+        username: resolved.username || username
+      }});
+    }} else {{
+      showToast(tr("Could not find this post's media", "Não foi possível localizar a mídia deste post"));
     }}
   }}
 
@@ -1350,8 +1509,8 @@ pub fn build_js_end(config: &AppConfig, session_nonce: &str) -> String {
         rb.addEventListener("click", async function (ev) {{
           ev.stopPropagation();
           showToast(tr("Resolving high-resolution Reel...", "Resolvendo Reel em alta resolução..."));
-          const sc = extractShortcodeFromElement(document);
-          const resolved = await resolveShortcodeMedia(sc);
+          const sc = resolveActiveReelShortcode();
+          const resolved = await resolveShortcodeMedia(sc, "video");
           if (resolved && resolved.videoUrl) {{
             triggerDownload({{
               url: resolved.videoUrl,

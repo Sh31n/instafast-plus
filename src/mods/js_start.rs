@@ -464,10 +464,31 @@ pub fn build_js_start(config: &AppConfig, session_nonce: &str) -> String {
   function registrySet(key, entry) {{
     if (!key) return;
     mediaRegistry.set(String(key), entry);
-    if (mediaRegistry.size > 300) {{
+    if (mediaRegistry.size > 1200) {{
       const oldest = mediaRegistry.keys().next().value;
       if (oldest !== undefined) mediaRegistry.delete(oldest);
     }}
+  }}
+
+  // Grids repeat a post with only its thumbnail: do not lose the video or slides we know.
+  function registrySetPost(key, entry) {{
+    const prev = mediaRegistry.get(String(key));
+    if (prev && ((prev.videoUrl && !entry.videoUrl) || (prev.carouselItems.length > 0 && entry.carouselItems.length === 0))) {{
+      return;
+    }}
+    registrySet(key, entry);
+  }}
+
+  function carouselItemsFromNode(node) {{
+    const out = [];
+    (Array.isArray(node.carousel_media) ? node.carousel_media : []).forEach(function (slide) {{
+      const v = slide && slide.video_versions && slide.video_versions[0];
+      const c = slide && slide.image_versions2 && slide.image_versions2.candidates && slide.image_versions2.candidates[0];
+      const vUrl = (v && v.url) || null;
+      const iUrl = (c && c.url) || null;
+      if (vUrl || iUrl) out.push({{ url: vUrl || iUrl, isVideo: Boolean(vUrl), imageUrl: iUrl }});
+    }});
+    return out;
   }}
 
   function friendshipSet(key, entry) {{
@@ -2595,7 +2616,7 @@ pub fn build_js_start(config: &AppConfig, session_nonce: &str) -> String {
         ? node.image_versions2.candidates
         : null;
 
-    if (videoVersions || imageCandidates) {{
+    if (videoVersions || imageCandidates || Array.isArray(node.carousel_media)) {{
       const videoUrl =
         videoVersions && videoVersions[0] && videoVersions[0].url
           ? String(videoVersions[0].url)
@@ -2617,10 +2638,11 @@ pub fn build_js_start(config: &AppConfig, session_nonce: &str) -> String {
         imageUrl: imageUrl,
         audioUrl: audioUrl,
         username: username || null,
+        carouselItems: carouselItemsFromNode(node),
         mediaType: isStory ? (audioUrl ? "story_music" : "story") : isReel ? "reel" : (videoUrl ? "feed_video" : "feed_photo")
       }};
-      if (node.code) registrySet(String(node.code), entry);
-      if (node.pk) registrySet(String(node.pk), entry);
+      if (node.code) registrySetPost(node.code, entry);
+      if (node.pk) registrySetPost(node.pk, entry);
       if (isStory && username) registrySet(String(username).toLowerCase() + ":story", entry);
     }}
 
