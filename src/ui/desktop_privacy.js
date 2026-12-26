@@ -209,9 +209,7 @@
       }
       const reels = /^\/reels?(\/|$)/.test(location.pathname);
       if (reels ? privacy.block_reels_ads : privacy.block_feed_ads || privacy.hide_sponsored_posts) {
-        for (const card of document.querySelectorAll(reels ? 'main section, main article' : 'article')) {
-          if (isSponsoredArticle(card)) hidden.add(card);
-        }
+        for (const card of findSponsoredCards(reels)) hidden.add(card);
       }
     }
     for (const node of previousHidden) {
