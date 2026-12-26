@@ -6411,17 +6411,23 @@ pub fn build_js_end(config: &AppConfig, session_nonce: &str) -> String {
         }}
       }});
     }}
-    if (blockReels && !IS_DEMO_SANDBOX && /^\/reels?(\/|$)/i.test(location.pathname || "")) {{
-      document.querySelectorAll("main section, main article").forEach(function (card) {{
-        if (card.dataset.ifSponsored === "true") return;
-        if (isSponsoredArticle(card)) {{
-          card.dataset.ifSponsored = "true";
-          card.style.setProperty("display", "none", "important");
-          card.querySelectorAll("video").forEach(function (v) {{
-            try {{ v.pause(); v.muted = true; }} catch (_) {{}}
-          }});
-          removed += 1;
-        }}
+    if (!IS_DEMO_SANDBOX) {{
+      const inReels = /^\/reels?(\/|$)/i.test(location.pathname || "");
+      const cards = (inReels ? blockReels : blockFeed) ? findSponsoredCards(inReels) : new Set();
+      document.querySelectorAll('[data-if-sponsored-card="1"]').forEach(function (card) {{
+        if (cards.has(card)) return;
+        // Recycled for an ordinary post
+        card.removeAttribute("data-if-sponsored-card");
+        card.style.removeProperty("display");
+      }});
+      cards.forEach(function (card) {{
+        if (card.getAttribute("data-if-sponsored-card") === "1" || (card.tagName === "ARTICLE" && !inReels)) return;
+        card.setAttribute("data-if-sponsored-card", "1");
+        card.style.setProperty("display", "none", "important");
+        card.querySelectorAll("video").forEach(function (v) {{
+          try {{ v.pause(); v.muted = true; }} catch (_) {{}}
+        }});
+        removed += 1;
       }});
     }}
     if (removed > 0) {{

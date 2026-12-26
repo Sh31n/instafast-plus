@@ -110,6 +110,7 @@ pub fn build_rules(config: &AppConfig) -> Vec<Value> {
         let story_ad_filters = [
             r"^https?://[^/]*instagram\.com/api/v1/feed/reels_ads",
             r"^https?://[^/]*instagram\.com/api/v1/stories/ads",
+            r"^https?://[^/]*instagram\.com/api/v[0-9]+/injected_story_units/",
         ];
         for filter in story_ad_filters {
             rules.push(block_rule(

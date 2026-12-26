@@ -105,6 +105,7 @@ pub fn build_js_start(config: &AppConfig, session_nonce: &str) -> String {
     statsTimer: null
   }};
 
+  const nativeJsonParse = JSON.parse;
   const mediaRegistry = new Map();
   const friendshipCache = new Map();
   const viewOnceCache = new Map();
@@ -490,6 +491,76 @@ pub fn build_js_start(config: &AppConfig, session_nonce: &str) -> String {
     }});
     return out;
   }}
+
+  // ── Ad removal in Instagram's own data ─────────────────────────────────
+  // Injected story/reel ads have dedicated fields; feed and reel connections carry
+  // ads as ordinary edges. Applies to API responses and the data embedded in the page.
+  const AD_DATA_RE = /"(?:xdt_injected_(?:story|reels)_units|xdt_api__v1__(?:feed__timeline|clips__home)__connection\w*)"/;
+
+  function isAdEdge(edge) {{
+    const node = edge && edge.node;
+    if (!node || typeof node !== "object") return false;
+    if (node.ad && typeof node.ad === "object") return true;
+    const media = node.media && typeof node.media === "object" ? node.media : node;
+    return Boolean(media.ad_id) || media.product_type === "ad";
+  }}
+
+  function pruneAds(root) {{
+    const c = cfg();
+    const inFeed = Boolean(c.block_feed_ads || c.hide_sponsored_posts);
+    let removed = 0;
+    const stack = [root];
+    for (let steps = 0; stack.length && steps < 200000; steps++) {{
+      const node = stack.pop();
+      const keys = Object.keys(node);
+      for (let i = 0; i < keys.length; i++) {{
+        const key = keys[i];
+        const val = node[key];
+        if (!val || typeof val !== "object") continue;
+        if (key === "xdt_injected_reels_units" && c.block_reels_ads) {{
+          delete node[key];
+          removed += 1;
+          continue;
+        }}
+        if (key === "xdt_injected_story_units" && c.block_story_ads) {{
+          if (Array.isArray(val.ad_media_items)) removed += val.ad_media_items.length;
+          delete val.ad_media_items;
+          continue;
+        }}
+        if (Array.isArray(val.edges) && (
+          (inFeed && key.indexOf("xdt_api__v1__feed__timeline__connection") === 0) ||
+          (c.block_reels_ads && key.indexOf("xdt_api__v1__clips__home__connection") === 0)
+        )) {{
+          const kept = val.edges.filter(function (e) {{ return !isAdEdge(e); }});
+          removed += val.edges.length - kept.length;
+          val.edges = kept;
+        }}
+        stack.push(val);
+      }}
+    }}
+    if (removed > 0) bumpStat("ads_blocked", removed);
+    return root;
+  }}
+
+  (function hookAdData() {{
+    JSON.parse = function parse(text) {{
+      const data = nativeJsonParse.apply(this, arguments);
+      try {{
+        if (data && typeof data === "object" && typeof text === "string" && AD_DATA_RE.test(text)) pruneAds(data);
+      }} catch (_) {{}}
+      return data;
+    }};
+    if (typeof Response === "function" && Response.prototype && typeof Response.prototype.json === "function") {{
+      const nativeJson = Response.prototype.json;
+      Response.prototype.json = function json() {{
+        const isOwn = /(^|\.)instagram\.com$/.test((this.url && new URL(this.url).hostname) || "");
+        const result = nativeJson.apply(this, arguments);
+        return isOwn ? result.then(function (data) {{
+          try {{ return data && typeof data === "object" ? pruneAds(data) : data; }} catch (_) {{ return data; }}
+        }}) : result;
+      }};
+    }}
+  }})();
 
   function friendshipSet(key, entry) {{
     if (!key) return;
@@ -1250,7 +1321,7 @@ pub fn build_js_start(config: &AppConfig, session_nonce: &str) -> String {
     const cleaned = stripForLoopPrefix(raw);
     if (!cleaned) return out;
     try {{
-      out.push(JSON.parse(cleaned));
+      out.push(nativeJsonParse(cleaned));
       return out;
     }} catch (_) {{}}
 
