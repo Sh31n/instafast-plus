@@ -474,6 +474,8 @@ pub fn build_js_start(config: &AppConfig, session_nonce: &str) -> String {
   // Grids repeat a post with only its thumbnail: do not lose the video or slides we know.
   function registrySetPost(key, entry) {{
     const prev = mediaRegistry.get(String(key));
+    if (prev && prev.hd && (!entry.hd || prev.hd.rank > entry.hd.rank)) entry.hd = prev.hd;
+    else if (prev && entry.hd) prev.hd = entry.hd;
     if (prev && ((prev.videoUrl && !entry.videoUrl) || (prev.carouselItems.length > 0 && entry.carouselItems.length === 0))) {{
       return;
     }}
@@ -922,7 +924,7 @@ pub fn build_js_start(config: &AppConfig, session_nonce: &str) -> String {
   }}
 
   function extractDashBestStreams(mpdXml) {{
-    const result = {{ videoUrl: null, audioUrl: null }};
+    const result = {{ videoUrl: null, audioUrl: null, hdVideoUrl: null, hdWidth: 0, hdHeight: 0 }};
     if (typeof mpdXml !== "string" || mpdXml.indexOf("<BaseURL") === -1) return result;
     try {{
       const setRe = /<AdaptationSet\b([^>]*)>([\s\S]*?)<\/AdaptationSet>/gi;
@@ -932,6 +934,7 @@ pub fn build_js_start(config: &AppConfig, session_nonce: &str) -> String {
       let bestVideoNonAv1Url = null;
       let bestVideoAnyUrl = null;
       let bestAudioBw = -1;
+      let bestHd = [-1, -1, -1];
 
       while ((setMatch = setRe.exec(mpdXml)) !== null) {{
         const setAttrs = setMatch[1] || "";
@@ -950,7 +953,7 @@ pub fn build_js_start(config: &AppConfig, session_nonce: &str) -> String {
           if (!/^https?:\/\//i.test(url)) continue;
 
           const bw = Number((/bandwidth=["'](\d+)["']/i.exec(repAttrs) || [])[1] || 0);
-          const w = Number((/width=["'](\d+)["']/i.exec(repAttrs) || [])[1] || 0);
+          const w = Number((/\bwidth=["'](\d+)["']/i.exec(repAttrs) || [])[1] || 0);
           const h = Number((/height=["'](\d+)["']/i.exec(repAttrs) || [])[1] || 0);
           const codecs = String((/codecs=["']([^"']+)["']/i.exec(repAttrs) || [])[1] || "");
           const hasAudioCfg = /<AudioChannelConfiguration/i.test(repBody);
@@ -965,6 +968,15 @@ pub fn build_js_start(config: &AppConfig, session_nonce: &str) -> String {
           }} else if (repIsVideo) {{
             const score = (w * h) * 1000000 + bw;
             const isAv1 = /av01/i.test(codecs);
+            // Resolution first; for equal sizes the codec more players can open, then bitrate.
+            const hd = [w * h, /avc/i.test(codecs) ? 2 : isAv1 ? 0 : 1, bw];
+            const diff = hd[0] - bestHd[0] || hd[1] - bestHd[1] || hd[2] - bestHd[2];
+            if (diff > 0) {{
+              bestHd = hd;
+              result.hdVideoUrl = url;
+              result.hdWidth = w;
+              result.hdHeight = h;
+            }}
             if (score > bestVideoScore) {{
               bestVideoScore = score;
               bestVideoAnyUrl = url;
@@ -993,6 +1005,118 @@ pub fn build_js_start(config: &AppConfig, session_nonce: &str) -> String {
     const base = String(videoUrl).split("#")[0];
     return base + "#if-video&if-audio=" + encodeURIComponent(String(audioUrl));
   }}
+
+  // ── Highest-resolution sources (the separate HD download) ──────────────
+  function largestCandidate(list) {{
+    let best = null;
+    let bestPixels = -1;
+    (Array.isArray(list) ? list : []).forEach(function (c) {{
+      const pixels = c && c.url ? (Number(c.width) || 0) * (Number(c.height) || 0) : -1;
+      if (pixels > bestPixels) {{
+        best = c;
+        bestPixels = pixels;
+      }}
+    }});
+    return best;
+  }}
+
+  function hdItemFromNode(n) {{
+    // Grids send only the cover of a video: that is not the video itself.
+    if (n.media_type === 2 && !n.video_versions && !n.video_dash_manifest) return null;
+    const ow = Number(n.original_width) || 0;
+    const oh = Number(n.original_height) || 0;
+    // Pages sometimes list only smaller copies: `full` says there is nothing larger to ask for.
+    const isFull = function (w, h) {{
+      return Math.min(w, h) >= Math.min(ow || 1080, oh || 1080) * 0.98;
+    }};
+    const images = (n.image_versions2 && n.image_versions2.candidates) || [];
+    // The list also holds square crops, which can have more pixels than the whole picture.
+    const whole = ow && oh
+      ? images.filter(function (c) {{ return c && c.height && Math.abs((c.width / c.height) / (ow / oh) - 1) < 0.02; }})
+      : [];
+    const image = largestCandidate(whole.length > 0 ? whole : images);
+    const imageUrl = image ? String(image.url) : null;
+
+    const progressive = largestCandidate(n.video_versions);
+    const dash = extractDashBestStreams(n.video_dash_manifest);
+    if (progressive || dash.hdVideoUrl) {{
+      // Instagram's single-file video stops at 720p; the player's own streams go higher but
+      // keep the sound apart. Never pick them if that would lose the sound.
+      const progressivePixels = progressive ? (Number(progressive.width) || 0) * (Number(progressive.height) || 0) : -1;
+      const keepsSound = Boolean(dash.audioUrl) || n.has_audio === false || !progressive;
+      if (dash.hdVideoUrl && keepsSound && dash.hdWidth * dash.hdHeight > progressivePixels) {{
+        return {{
+          isVideo: true, url: dash.hdVideoUrl, audioUrl: dash.audioUrl, imageUrl: imageUrl,
+          width: dash.hdWidth, height: dash.hdHeight, full: isFull(dash.hdWidth, dash.hdHeight)
+        }};
+      }}
+      return {{
+        isVideo: true, url: String(progressive.url), audioUrl: null, imageUrl: imageUrl,
+        width: Number(progressive.width) || 0, height: Number(progressive.height) || 0,
+        full: isFull(Number(progressive.width) || 0, Number(progressive.height) || 0)
+      }};
+    }}
+    if (!image) return null;
+    const width = Number(image.width) || 0;
+    const height = Number(image.height) || 0;
+    return {{
+      isVideo: false, url: imageUrl, audioUrl: null, imageUrl: imageUrl,
+      width: width, height: height, full: isFull(width, height)
+    }};
+  }}
+
+  function hdMediaFromNode(node) {{
+    const slides = Array.isArray(node.carousel_media) && node.carousel_media.length > 0 ? node.carousel_media : null;
+    if (node.media_type === 8 && !slides) return null;
+    const items = (slides || [node]).map(function (n) {{ return n ? hdItemFromNode(n) : null; }});
+    if (items.some(function (it) {{ return !it; }})) return null;
+    const user = node.user || node.owner;
+    return {{
+      isCarousel: Boolean(slides),
+      items: items,
+      username: (user && user.username) || null,
+      // Orders copies of one post: all slides, then the video rather than its cover, then size.
+      rank: items.reduce(function (sum, it) {{ return sum + (it.isVideo ? 1e10 : 0) + it.width * it.height; }}, slides ? 1e12 : 0),
+      full: items.every(function (it) {{ return it.full; }})
+    }};
+  }}
+
+  // One person's stories or one highlight, in the order of the viewer's progress bar.
+  function hdReelFromNode(node) {{
+    if (!node || !Array.isArray(node.items) || node.items.length === 0) return null;
+    if (!node.items.some(function (n) {{ return n && n.image_versions2; }})) return null;
+    const id = String(node.id || "");
+    const username = (node.user && node.user.username) || null;
+    const key = id.indexOf("highlight:") === 0 ? id : username ? "stories:" + String(username).toLowerCase() : null;
+    if (!key) return null;
+    return {{
+      key: key,
+      username: username,
+      items: node.items.map(function (n) {{
+        const item = n ? hdItemFromNode(n) : null;
+        if (item) {{
+          item.pk = String(n.pk || n.id || "").split("_")[0];
+          item.duration = Number(n.video_duration) || 0;
+          // What the ordinary story buttons save: the single-file video and the added music.
+          const single = item.isVideo && n.video_versions && n.video_versions[0];
+          const music = n.story_music_stickers && n.story_music_stickers[0] && n.story_music_stickers[0].music_asset_info;
+          item.plainUrl = (item.isVideo ? single && single.url : item.imageUrl) || null;
+          item.musicUrl = (music && (music.progressive_download_url || music.fast_start_progressive_download_url)) || null;
+        }}
+        return item;
+      }})
+    }};
+  }}
+  Object.defineProperty(window, "__instafastHdReelFromNode", {{
+    value: hdReelFromNode,
+    enumerable: false,
+    configurable: false
+  }});
+  Object.defineProperty(window, "__instafastHdMediaFromNode", {{
+    value: hdMediaFromNode,
+    enumerable: false,
+    configurable: false
+  }});
 
   function threadMatchesAlias(a, b) {{
     const sa = String(a || "").trim();
@@ -2681,6 +2805,9 @@ pub fn build_js_start(config: &AppConfig, session_nonce: &str) -> String {
       friendshipSet(username, {{ followed_by: !!node.followed_by, following: !!node.following }});
     }}
 
+    const hdReel = hdReelFromNode(node);
+    if (hdReel) registrySet(hdReel.key, hdReel);
+
     const videoVersions = Array.isArray(node.video_versions) ? node.video_versions : null;
     const imageCandidates =
       node.image_versions2 && Array.isArray(node.image_versions2.candidates)
@@ -2710,11 +2837,11 @@ pub fn build_js_start(config: &AppConfig, session_nonce: &str) -> String {
         audioUrl: audioUrl,
         username: username || null,
         carouselItems: carouselItemsFromNode(node),
+        hd: hdMediaFromNode(node),
         mediaType: isStory ? (audioUrl ? "story_music" : "story") : isReel ? "reel" : (videoUrl ? "feed_video" : "feed_photo")
       }};
       if (node.code) registrySetPost(node.code, entry);
       if (node.pk) registrySetPost(node.pk, entry);
-      if (isStory && username) registrySet(String(username).toLowerCase() + ":story", entry);
     }}
 
     for (const key of Object.keys(node)) {{

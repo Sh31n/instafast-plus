@@ -125,6 +125,7 @@ pub fn build_js_end(config: &AppConfig, session_nonce: &str) -> String {
     download: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="M7 10l5 5 5-5"/><path d="M5 20h14"/></svg>',
     download_lg: '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11"/><path d="M7.5 10.5 12 15l4.5-4.5"/><path d="M5 19.5h14"/></svg>',
     download_md: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="M7 10l5 5 5-5"/><path d="M5 20h14"/></svg>',
+    download_hd: '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="3"/><path d="M6.5 9v6M10.5 9v6M6.5 12h4"/><path d="M14 9v6h1a3 3 0 0 0 0-6Z"/></svg>',
     download_music: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 17V6l10-2v9"/><circle cx="6.5" cy="17.5" r="2.5"/><path d="M17 15v6"/><path d="M14.5 18.5 17 21l2.5-2.5"/></svg>',
     copy: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2.5"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>',
     translate: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8"/><path d="M12 3a13 13 0 0 1 0 18M12 3a13 13 0 0 0 0 18"/></svg>',
@@ -741,6 +742,8 @@ pub fn build_js_end(config: &AppConfig, session_nonce: &str) -> String {
   }}
 
   function extractShortcodeFromElement(el) {{
+    // On a post's own page the address is certain; links there can lead to other posts.
+    if (el && el.nodeType === 1 && el.hasAttribute("data-if-post-page")) return shortcodeFromPath(location.pathname);
     if (el) {{
       const links = Array.from(
         el.querySelectorAll('a[href*="/p/"], a[href*="/reel/"], a[href*="/reels/"], a[href*="/tv/"]')
@@ -954,6 +957,8 @@ pub fn build_js_end(config: &AppConfig, session_nonce: &str) -> String {
   }}
 
   async function resolveActiveStoryMedia(wantMusic) {{
+    // Read the screen now: the next story may open while this one is being looked up.
+    const open = readOpenStory();
     const pathParts = location.pathname.split("/").filter(Boolean);
     const username = pathParts[0] === "stories" && pathParts[1] && pathParts[1] !== "highlights"
       ? pathParts[1]
@@ -975,59 +980,18 @@ pub fn build_js_end(config: &AppConfig, session_nonce: &str) -> String {
       }}
     }}
 
-    const reg = window.__instafastMediaRegistry;
-    if (username && reg && reg.has(username.toLowerCase() + ":story")) {{
-      const entry = reg.get(username.toLowerCase() + ":story");
-      const url = entry.videoUrl || entry.imageUrl;
-      if (url) {{
-        return {{
-          url: url,
-          mediaType: wantMusic && entry.audioUrl ? "story_music" : "story",
-          audioUrl: wantMusic ? entry.audioUrl : null,
-          username: username
-        }};
-      }}
+    const found = await resolveOpenStory(open, function (item) {{ return Boolean(item.plainUrl); }});
+    if (found && found.item.plainUrl) {{
+      const musicUrl = wantMusic ? found.item.musicUrl : null;
+      return {{
+        url: found.item.plainUrl,
+        mediaType: musicUrl ? "story_music" : "story",
+        audioUrl: musicUrl,
+        username: found.username
+      }};
     }}
-
-    if (username) {{
-      try {{
-        const profResp = await fetch("/api/v1/users/web_profile_info/?username=" + encodeURIComponent(username), {{
-          credentials: "include",
-          headers: igApiHeaders()
-        }});
-        if (profResp.ok) {{
-          const prof = await profResp.json();
-          const uid = prof && prof.data && prof.data.user && prof.data.user.id;
-          if (uid) {{
-            const reelResp = await fetch("/api/v1/feed/reels_media/?reel_ids=" + encodeURIComponent(uid), {{
-              credentials: "include",
-              headers: igApiHeaders()
-            }});
-            if (reelResp.ok) {{
-              const reelData = await reelResp.json();
-              const reel = (reelData && reelData.reels && reelData.reels[uid]) ||
-                (reelData && reelData.reels_media && reelData.reels_media[0]);
-              const items = reel && Array.isArray(reel.items) ? reel.items : [];
-              const item = items[0];
-              if (item) {{
-                const vUrl = item.video_versions && item.video_versions[0] && item.video_versions[0].url;
-                const iUrl = item.image_versions2 && item.image_versions2.candidates && item.image_versions2.candidates[0] && item.image_versions2.candidates[0].url;
-                const mInfo = item.story_music_stickers && item.story_music_stickers[0] && item.story_music_stickers[0].music_asset_info;
-                const aUrl = mInfo ? (mInfo.progressive_download_url || mInfo.fast_start_progressive_download_url || null) : null;
-                if (vUrl || iUrl) {{
-                  return {{
-                    url: vUrl || iUrl,
-                    mediaType: wantMusic && aUrl ? "story_music" : "story",
-                    audioUrl: wantMusic ? aUrl : null,
-                    username: username
-                  }};
-                }}
-              }}
-            }}
-          }}
-        }}
-      }} catch (_) {{}}
-    }}
+    // Saving another story, or a video's cover, would be worse than saying it was not found.
+    if (hasVideo) return null;
 
     const fallbackImg = pickLargestVisibleImage(document);
     if (fallbackImg) {{
@@ -1312,6 +1276,310 @@ pub fn build_js_end(config: &AppConfig, session_nonce: &str) -> String {
     }}
   }}
 
+  // ── Separate HD download: the largest files Instagram has for a post ─────
+  async function resolveHdMedia(shortcode, want) {{
+    const fromNode = window.__instafastHdMediaFromNode;
+    if (!shortcode || typeof fromNode !== "function") return null;
+    const reg = window.__instafastMediaRegistry;
+    const known = reg && reg.get(shortcode);
+    let best = (known && known.hd) || null;
+    const isDone = function () {{
+      return Boolean(
+        best && best.full &&
+        (!want.carousel || best.isCarousel) &&
+        (!want.video || best.items.some(function (it) {{ return it.isVideo; }}))
+      );
+    }};
+    if (isDone()) return best;
+
+    const consider = function (root) {{
+      const node = findMediaNodeByShortcode(root, shortcode);
+      const media = node ? fromNode(node) : null;
+      if (media && (!best || media.rank > best.rank)) best = media;
+      return isDone();
+    }};
+    const scripts = document.querySelectorAll('script[type="application/json"]');
+    for (let i = 0; i < scripts.length; i++) {{
+      const txt = scripts[i].textContent || "";
+      if (txt.indexOf('"' + shortcode + '"') === -1) continue;
+      try {{
+        if (consider(JSON.parse(txt))) return best;
+      }} catch (_) {{}}
+    }}
+    try {{
+      const resp = await fetch("/api/v1/media/" + shortcodeToMediaId(shortcode) + "/info/", {{
+        credentials: "include",
+        headers: igApiHeaders()
+      }});
+      if (resp.ok) consider(await resp.json());
+    }} catch (_) {{}}
+    return best;
+  }}
+
+  function triggerHdDownload(item, shortcode, username, index, singleType) {{
+    const suffix = index === null ? "" : "_" + String(index + 1).padStart(2, "0");
+    triggerDownload({{
+      url: item.url,
+      audioUrl: item.audioUrl,
+      mediaType: index === null ? singleType || (item.isVideo ? "feed_video" : "feed_photo") : (item.isVideo ? "feed_video" : "carousel"),
+      username: username,
+      filenameHint: shortcode + suffix + "_HD" + (item.isVideo ? ".mp4" : ".jpg")
+    }});
+  }}
+
+  function hdSizeLabel(item) {{
+    return item.width && item.height ? " (" + item.width + "×" + item.height + ")" : "";
+  }}
+
+  // `mode` is "single", "current" (the carousel slide on screen) or "all".
+  async function downloadHd(shortcode, mode, article, singleType) {{
+    // Read the slide now: the user may swipe while the post is being looked up.
+    const active = mode === "current" ? pickActiveMedia(article) : null;
+    showToast(tr("Finding the highest resolution...", "Buscando a maior resolução..."));
+    const wantVideo = singleType === "reel" || Boolean(active && active.tagName === "VIDEO");
+    const media = await resolveHdMedia(shortcode, {{
+      video: wantVideo,
+      carousel: Boolean(article) && isArticleCarousel(article, shortcode)
+    }});
+    if (!media || (wantVideo && !media.items.some(function (it) {{ return it.isVideo; }}))) {{
+      showToast(tr("Could not find this post's HD media", "Não foi possível localizar a mídia HD deste post"));
+      return;
+    }}
+    if (mode === "all" || !media.isCarousel) {{
+      media.items.forEach(function (item, i) {{
+        triggerHdDownload(item, shortcode, media.username, media.isCarousel ? i : null, singleType);
+      }});
+      showToast(
+        media.isCarousel
+          ? tr("Downloading " + media.items.length + " HD item(s)", "Baixando " + media.items.length + " mídia(s) em HD")
+          : tr("Downloading in HD", "Baixando em HD") + hdSizeLabel(media.items[0])
+      );
+      return;
+    }}
+    const idx = active ? activeCarouselIndex(article, active, media.items) : -1;
+    const item = media.items[idx];
+    if (!item || item.isVideo !== (active.tagName === "VIDEO")) {{
+      showToast(tr("Could not tell which slide is open", "Não foi possível identificar o slide aberto"));
+      return;
+    }}
+    triggerHdDownload(item, shortcode, media.username, idx, null);
+    showToast(tr("Downloading in HD", "Baixando em HD") + hdSizeLabel(item));
+  }}
+
+  // What the story viewer shows now. The filled part of the progress bar is the open story.
+  function readOpenStory() {{
+    const cx = (window.innerWidth || 1200) / 2;
+    let el = null;
+    document.querySelectorAll("video, img").forEach(function (m) {{
+      const r = m.getBoundingClientRect();
+      if (r.width < 200 || r.height < 200 || r.left > cx || r.right < cx) return;
+      if (!el || (m.tagName === "VIDEO" && el.tagName !== "VIDEO")) el = m;
+    }});
+    let bar = null;
+    document.querySelectorAll('div[style*="translateX("]').forEach(function (fill) {{
+      const part = fill.parentElement;
+      const parts = part && part.parentElement ? Array.from(part.parentElement.children) : [];
+      const isBar = parts.length > 0 && parts.every(function (p) {{ return p.getBoundingClientRect().height <= 8; }});
+      if (!isBar || !/translateX\(-?[\d.e-]+%\)/.test(fill.getAttribute("style"))) return;
+      const r = part.parentElement.getBoundingClientRect();
+      if (r.left <= cx && r.right >= cx) bar = {{ index: parts.indexOf(part), count: parts.length }};
+    }});
+    const path = location.pathname.split("/").filter(Boolean);
+    const isVideo = Boolean(el && el.tagName === "VIDEO");
+    return {{
+      isVideo: isVideo,
+      imageName: el && !isVideo ? cdnFileName(el.currentSrc || el.src) : "",
+      duration: isVideo && isFinite(el.duration) ? el.duration : 0,
+      bar: bar,
+      highlight: path[1] === "highlights" ? path[2] : null,
+      username: path[1] === "highlights" ? null : path[1] || null,
+      pk: path[1] === "highlights" ? null : path[2] || null
+    }};
+  }}
+
+  // Returns the open story from the list, or null when it cannot be told for certain.
+  function findOpenStory(items, open) {{
+    const sameLength = function (it) {{
+      return Boolean(it && it.isVideo && (!open.duration || !it.duration || Math.abs(it.duration - open.duration) < 0.5));
+    }};
+    if (!open.isVideo) {{
+      return (open.imageName && items.find(function (it) {{ return it && cdnFileName(it.imageUrl) === open.imageName; }})) || null;
+    }}
+    if (open.bar) {{
+      const at = open.bar.count === items.length ? items[open.bar.index] : null;
+      return sameLength(at) ? at : null;
+    }}
+    const byPk = items.find(function (it) {{ return it && open.pk && it.pk === open.pk; }});
+    if (byPk) return sameLength(byPk) ? byPk : null;
+    const matches = open.duration ? items.filter(sameLength) : [];
+    return matches.length === 1 ? matches[0] : null;
+  }}
+
+  // `accept` says whether a copy of the open story is good enough to stop looking.
+  async function resolveOpenStory(open, accept) {{
+    const fromNode = window.__instafastHdReelFromNode;
+    const key = open.highlight ? "highlight:" + open.highlight : open.username ? "stories:" + open.username.toLowerCase() : null;
+    if (!key || typeof fromNode !== "function") return null;
+    const reg = window.__instafastMediaRegistry;
+    let best = null;
+    const consider = function (reel) {{
+      const item = reel && reel.key === key ? findOpenStory(reel.items, open) : null;
+      if (item && (!best || item.width * item.height > best.item.width * best.item.height)) {{
+        best = {{ item: item, username: reel.username || open.username }};
+      }}
+      return Boolean(best && accept(best.item));
+    }};
+    const considerAll = function (root) {{
+      const stack = [root];
+      while (stack.length) {{
+        const node = stack.pop();
+        if (!node || typeof node !== "object") continue;
+        const reel = fromNode(node);
+        if (reel) {{
+          if (reg && reel.key === key) reg.set(key, reel);
+          if (consider(reel)) return true;
+          continue;
+        }}
+        Object.values(node).forEach(function (v) {{ if (v && typeof v === "object") stack.push(v); }});
+      }}
+      return false;
+    }};
+
+    if (reg && consider(reg.get(key))) return best;
+    const scripts = document.querySelectorAll('script[type="application/json"]');
+    for (let i = 0; i < scripts.length; i++) {{
+      const txt = scripts[i].textContent || "";
+      if (txt.indexOf("reels_media") === -1) continue;
+      try {{
+        if (considerAll(JSON.parse(txt))) return best;
+      }} catch (_) {{}}
+    }}
+    try {{
+      const get = async function (url) {{
+        const resp = await fetch(url, {{ credentials: "include", headers: igApiHeaders() }});
+        return resp.ok ? resp.json() : null;
+      }};
+      let reelId = open.highlight ? key : null;
+      if (!reelId) {{
+        const prof = await get("/api/v1/users/web_profile_info/?username=" + encodeURIComponent(open.username));
+        reelId = prof && prof.data && prof.data.user && prof.data.user.id;
+      }}
+      if (reelId) considerAll(await get("/api/v1/feed/reels_media/?reel_ids=" + encodeURIComponent(reelId)));
+    }} catch (_) {{}}
+    return best;
+  }}
+
+  async function downloadHdStory() {{
+    // Read the screen now: the next story may open while this one is being looked up.
+    const open = readOpenStory();
+    showToast(tr("Finding the highest resolution...", "Buscando a maior resolução..."));
+    const found = await resolveOpenStory(open, function (item) {{ return item.full; }});
+    if (!found) {{
+      showToast(tr("Could not find this Story's HD media", "Não foi possível localizar a mídia HD deste Story"));
+      return;
+    }}
+    const item = found.item;
+    triggerDownload({{
+      url: item.url,
+      audioUrl: item.audioUrl,
+      mediaType: "story",
+      username: found.username,
+      filenameHint: (found.username || "instagram") + "_story_" + item.pk + "_HD" + (item.isVideo ? ".mp4" : ".jpg")
+    }});
+    showToast(tr("Downloading in HD", "Baixando em HD") + hdSizeLabel(item));
+  }}
+
+  function createHdButton(className, onClick) {{
+    const btn = document.createElement("button");
+    const label = tr("Download in highest resolution", "Baixar na maior resolução");
+    btn.type = "button";
+    btn.className = className;
+    btn.setAttribute("data-if-injected", "download-hd");
+    btn.setAttribute("aria-label", label);
+    btn.title = label;
+    btn.innerHTML = IG_ICONS.download_hd;
+    btn.addEventListener("click", function (ev) {{
+      ev.preventDefault();
+      ev.stopPropagation();
+      onClick(btn);
+    }});
+    return btn;
+  }}
+
+  function handleArticleHdDownload(article, anchorBtn) {{
+    const shortcode = extractShortcodeFromElement(article);
+    if (isArticleCarousel(article, shortcode) && cfg().download_carousels) {{
+      openCarouselDownloadMenu(
+        anchorBtn,
+        function () {{ downloadHd(shortcode, "current", article); }},
+        function () {{ downloadHd(shortcode, "all", article); }}
+      );
+      return;
+    }}
+    // "current" still picks one slide if the post turns out to be a carousel.
+    downloadHd(shortcode, "current", article);
+  }}
+
+  // A post opened on its own (/p/<code>/, also over a profile) is not an <article>.
+  function findPostPageActions() {{
+    if (!/^\/(?:[^/]+\/)?(?:p|tv)\/[A-Za-z0-9_-]+/.test(location.pathname)) return null;
+    const sections = Array.from(document.querySelectorAll('[role="dialog"] section, main section'));
+    return sections.find(function (s) {{
+      return s.querySelectorAll("svg").length >= 3 && !s.querySelector("form, textarea") && !s.closest("article");
+    }}) || null;
+  }}
+
+  // The smallest box around the action row that also holds the photo or video.
+  function postPageRoot(actions) {{
+    let node = actions.parentElement;
+    while (node && node !== document.body) {{
+      const hasMedia = Array.from(node.querySelectorAll("img, video")).some(function (m) {{
+        const r = m.getBoundingClientRect();
+        return r.width >= 250 && r.height >= 200;
+      }});
+      if (hasMedia) return node;
+      node = node.parentElement;
+    }}
+    return null;
+  }}
+
+  function syncPostPageButtons() {{
+    if (IS_DEMO_SANDBOX || !(cfg().download_feed_photos || cfg().download_feed_videos)) return;
+    const actions = findPostPageActions();
+    if (!actions || actions.querySelector('[data-if-injected="download"]') || !postPageRoot(actions)) return;
+    const withRoot = function (run) {{
+      return function (btn) {{
+        // Looked up on click: the same row is reused when another post opens.
+        const root = postPageRoot(actions);
+        if (!root) return;
+        document.querySelectorAll("[data-if-post-page]").forEach(function (el) {{ el.removeAttribute("data-if-post-page"); }});
+        root.setAttribute("data-if-post-page", "1");
+        run(root, btn);
+      }};
+    }};
+    const hdBtn = createHdButton("if-ig-action-btn if-ig-action-btn-post", withRoot(handleArticleHdDownload));
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "if-ig-action-btn if-ig-action-btn-post";
+    btn.setAttribute("data-if-injected", "download");
+    btn.setAttribute("aria-label", tr("Download", "Baixar"));
+    btn.title = tr("Download", "Baixar");
+    btn.innerHTML = IG_ICONS.download_lg;
+    const onClick = withRoot(handleLiveArticleDownload);
+    btn.addEventListener("click", function (ev) {{
+      ev.preventDefault();
+      ev.stopPropagation();
+      onClick(btn);
+    }});
+    // The last group of the row holds Save.
+    const host = actions.children.length > 1 ? actions.lastElementChild : actions;
+    host.style.display = "flex";
+    host.style.flexDirection = "row";
+    host.style.alignItems = "center";
+    if (host === actions) host.append(btn, hdBtn);
+    else host.prepend(btn, hdBtn);
+  }}
+
   function insertArticleDownloadButton(article, btn) {{
     const explicit = article.querySelector("[data-if-actions]");
     if (explicit) {{
@@ -1369,6 +1637,7 @@ pub fn build_js_end(config: &AppConfig, session_nonce: &str) -> String {
     const containers = document.querySelectorAll(
       "[data-if-media-type], article, .if-story-viewer, .if-reel-card, .if-direct-media, .if-audio-msg"
     );
+    syncPostPageButtons();
     containers.forEach(function (el) {{
       if (el.getAttribute("data-if-sponsored") === "true" || (el.closest && el.closest('[data-if-sponsored="true"]'))) return;
       if (el.querySelector('[data-if-injected="download"]')) return;
@@ -1427,6 +1696,9 @@ pub fn build_js_end(config: &AppConfig, session_nonce: &str) -> String {
       }});
       if (el.tagName === "ARTICLE") {{
         insertArticleDownloadButton(el, btn);
+        if (!explicitUrl && !IS_DEMO_SANDBOX) {{
+          btn.after(createHdButton("if-ig-action-btn", function (hdBtn) {{ handleArticleHdDownload(el, hdBtn); }}));
+        }}
       }} else {{
         const actionHost = el.querySelector("[data-if-actions]") || el;
         actionHost.appendChild(btn);
@@ -1439,7 +1711,7 @@ pub fn build_js_end(config: &AppConfig, session_nonce: &str) -> String {
     if (IS_DEMO_SANDBOX || !document.body) return;
     const path = location.pathname || "";
     const isStories = path.indexOf("/stories/") === 0;
-    const isReels = path.indexOf("/reel/") === 0 || path.indexOf("/reels/") === 0 || path === "/reels";
+    const isReels = /^\/(?:[^/]+\/)?reel\//.test(path) || path.indexOf("/reels/") === 0 || path === "/reels";
 
     let storyBar = document.getElementById("if-story-floating-bar");
     if (isStories && (cfg().download_stories || cfg().download_stories_with_music)) {{
@@ -1466,6 +1738,7 @@ pub fn build_js_end(config: &AppConfig, session_nonce: &str) -> String {
             }}
           }});
           storyBar.appendChild(b1);
+          storyBar.appendChild(createHdButton("if-floating-icon-btn", downloadHdStory));
         }}
         if (cfg().download_stories_with_music) {{
           const b2 = document.createElement("button");
@@ -1523,6 +1796,9 @@ pub fn build_js_end(config: &AppConfig, session_nonce: &str) -> String {
           }}
         }});
         reelBar.appendChild(rb);
+        reelBar.appendChild(createHdButton("if-floating-icon-btn", function () {{
+          downloadHd(resolveActiveReelShortcode(), "single", null, "reel");
+        }}));
         document.body.appendChild(reelBar);
       }}
       reelBar.style.display = "flex";
@@ -6400,7 +6676,7 @@ pub fn build_js_end(config: &AppConfig, session_nonce: &str) -> String {
               v.muted = true;
             }} catch (_) {{}}
           }});
-          art.querySelectorAll('[data-if-injected="download"]').forEach(function (b) {{
+          art.querySelectorAll('[data-if-injected^="download"]').forEach(function (b) {{
             b.remove();
           }});
           if (!wasAlreadyHidden) removed += 1;

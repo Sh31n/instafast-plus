@@ -1246,6 +1246,9 @@ article[data-if-sponsored="true"],
 .if-ig-action-btn:active {
     transform: scale(0.92) !important;
 }
+.if-ig-action-btn-post {
+    padding: 4px !important;
+}
 .if-ig-action-btn-sm {
     padding: 4px !important;
     color: var(--if-text-secondary) !important;
